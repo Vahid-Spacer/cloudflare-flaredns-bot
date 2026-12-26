@@ -214,6 +214,7 @@ ICONS = {
     "SPINNER": "⏳",
 }
 EOF
+    chmod 600 "$CONFIG_FILE"
 
     echo -e "${GREEN}└── config.py created/updated successfully at ${CONFIG_FILE}.${RESET}"
     echo
@@ -249,9 +250,9 @@ manage_cloudflare_tokens() {
                     jq . "$ACC_FILE" 2>/dev/null || cat "$ACC_FILE"
                 else
                     if command -v python3 &>/dev/null; then
-                        python3 - <<PYEOF
+                        python3 - "$ACC_FILE" <<'PYEOF'
 import json,sys
-p="${ACC_FILE}"
+p=sys.argv[1]
 try:
     data=json.load(open(p,"r",encoding="utf-8"))
     print(json.dumps(data,indent=2,ensure_ascii=False))
@@ -279,9 +280,9 @@ PYEOF
                     pause
                     continue
                 fi
-                python3 - <<PYEOF
-import json,os
-path="${ACC_FILE}"
+                python3 - "$ACC_FILE" "$accname" "$acctoken" <<'PYEOF'
+import json,os,sys
+path,name,token=sys.argv[1:4]
 data={}
 if os.path.exists(path):
     try:
@@ -289,7 +290,7 @@ if os.path.exists(path):
             data=json.load(f)
     except Exception:
         data={}
-data["${accname}"]="${acctoken}"
+data[name]=token
 with open(path,"w",encoding="utf-8") as f:
     json.dump(data,f,ensure_ascii=False,indent=2)
 PYEOF
@@ -305,9 +306,9 @@ PYEOF
                     pause
                     continue
                 fi
-                python3 - <<PYEOF
-import json,os
-path="${ACC_FILE}"
+                python3 - "$ACC_FILE" "$accname" <<'PYEOF'
+import json,os,sys
+path,name=sys.argv[1:3]
 if not os.path.exists(path):
     exit()
 try:
@@ -315,8 +316,8 @@ try:
         data=json.load(f)
 except Exception:
     data={}
-if "${accname}" in data:
-    del data["${accname}"]
+if name in data:
+    del data[name]
     with open(path,"w",encoding="utf-8") as f:
         json.dump(data,f,ensure_ascii=False,indent=2)
 PYEOF
@@ -395,8 +396,11 @@ uninstall_bot() {
         return
     fi
 
+    local acc_file
+    acc_file="$(get_accounts_file)"
+
     echo -e "${YELLOW}Stopping bot (normal & screen)...${RESET}"
-    pkill -f "python.*bot.py" 2>/dev/null || true
+    pkill -f "python.* $BASE_DIR/bot.py" 2>/dev/null || true
     screen -S "$SCREEN_NAME" -X quit 2>/dev/null || true
 
     echo -e "${YELLOW}Removing virtualenv...${RESET}"
@@ -404,7 +408,7 @@ uninstall_bot() {
 
     echo -e "${YELLOW}Removing config.py and accounts.json...${RESET}"
     rm -f "$CONFIG_FILE"
-    rm -f "$BASE_DIR/accounts.json"
+    rm -f "$acc_file"
 
     echo -e "${GREEN}✅ Bot and configs removed. bot.py and install.sh are kept.${RESET}"
 }
@@ -426,14 +430,14 @@ start_bot_normal() {
     cd "$BASE_DIR" || exit 1
     # shellcheck disable=SC1090
     source "$VENV_DIR/bin/activate"
-    python bot.py
+    python "$BASE_DIR/bot.py"
     deactivate
 }
 
 stop_bot_normal() {
     show_header
     echo -e "${CYAN}⏹  Stopping bot (python bot.py processes)...${RESET}"
-    pkill -f "python.*bot.py" 2>/dev/null && \
+    pkill -f "python.* $BASE_DIR/bot.py" 2>/dev/null && \
         echo -e "${GREEN}✔ Bot processes stopped.${RESET}" || \
         echo -e "${YELLOW}No active bot process found.${RESET}"
 }
@@ -457,7 +461,7 @@ start_bot_screen() {
     fi
 
     cd "$BASE_DIR" || exit 1
-    screen -dmS "$SCREEN_NAME" bash -c "source '$VENV_DIR/bin/activate' && python bot.py"
+    screen -dmS "$SCREEN_NAME" bash -c "source '$VENV_DIR/bin/activate' && python '$BASE_DIR/bot.py'"
     echo -e "${GREEN}✅ Bot started in screen session: ${SCREEN_NAME}${RESET}"
     echo -e "Attach with: ${BOLD}screen -r ${SCREEN_NAME}${RESET}"
 }
