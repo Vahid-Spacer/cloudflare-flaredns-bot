@@ -50,7 +50,7 @@
 ## 🚀 نصب سریع (Quick Install)
 
 ```
-bash <(curl -sSL https://raw.githubusercontent.com/MohmRzw/cloudflare-flaredns-bot/main/remote-install.sh)
+bash <(curl -sSL https://raw.githubusercontent.com/Vahid-Spacer/cloudflare-flaredns-bot/main/remote-install.sh)
 ```
 
 ### ⚡️ نصب جایگزین (Alternative Install)
@@ -58,7 +58,7 @@ bash <(curl -sSL https://raw.githubusercontent.com/MohmRzw/cloudflare-flaredns-b
 اگر روش بالا اجرا نشد:
 
 ```bash
-git clone https://github.com/MohmRzw/cloudflare-flaredns-bot.git
+git clone https://github.com/Vahid-Spacer/cloudflare-flaredns-bot.git
 cd cloudflare-flaredns-bot
 chmod +x install.sh
 sudo ./install.sh
