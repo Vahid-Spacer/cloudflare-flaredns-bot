@@ -1,83 +1,248 @@
-import os
-import json
 import asyncio
-from aiohttp import ClientSession
+import hashlib
+import html
+import ipaddress
+import json
+import logging
+import os
+import re
+from pathlib import Path
+
+from aiohttp import ClientError, ClientSession, ClientTimeout
 from aiogram import Bot, Dispatcher, F
-from aiogram.types import Message, CallbackQuery, InlineKeyboardButton
-from aiogram.filters import Command
-from aiogram.enums import ParseMode
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.context import FSMContext
 from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import BufferedInputFile, CallbackQuery, ErrorEvent, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from aiogram.exceptions import TelegramBadRequest
 
 from config import BOT_TOKEN, ADMIN_ID, API_URL, ACCOUNTS_FILE, ICONS
 
 
 dp = Dispatcher()
-user_cache: dict[int, dict] = {}  # {user_id: {...}}
+user_cache: dict[int, dict] = {}
+
+ACCOUNTS_PATH = Path(__file__).resolve().parent / ACCOUNTS_FILE
+RECORD_TYPES = ["A", "AAAA", "CNAME", "TXT", "MX", "NS"]
+PROXIABLE = {"A", "AAAA", "CNAME"}
+ZONES_PER_PAGE = 6
+RECORDS_PER_PAGE = 8
 
 
-# ==================== آیکون پروکسی ====================
-def get_proxy_icon(proxied: bool) -> str:
-    return ICONS["PROXIED"] if proxied else ICONS["DNS_ONLY"]
+# ==================== کمکی ====================
+def esc(value) -> str:
+    return html.escape(str(value), quote=False)
 
 
-# ==================== مدیریت فایل اکانت‌ها ====================
+def icon(key: str, default: str = "🔹") -> str:
+    return ICONS.get(key, default)
+
+
+def short(value: str, size: int) -> str:
+    return value if len(value) <= size else value[:size] + "…"
+
+
+def cache_of(uid: int) -> dict:
+    return user_cache.setdefault(uid, {})
+
+
+def keyboard(*rows):
+    """هر ردیف: لیستی از (متن، callback_data)"""
+    kb = InlineKeyboardBuilder()
+    for row in rows:
+        if row:
+            line = InlineKeyboardBuilder()
+            for text, data in row:
+                line.button(text=text, callback_data=data)
+            line.adjust(len(row))
+            kb.attach(line)
+    return kb.as_markup()
+
+
+def back_btn(target: str = "home"):
+    return keyboard([(f"{icon('BACK')} بازگشت", target)])
+
+
+async def show(event, text: str, markup=None):
+    """برای دکمه پیام را ویرایش می‌کند و برای پیام متنی پاسخ می‌دهد."""
+    if isinstance(event, Message):
+        return await event.answer(text, reply_markup=markup, disable_web_page_preview=True)
+    try:
+        return await event.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e):
+            raise
+
+
+# ==================== دسترسی ====================
+@dp.update.outer_middleware()
+async def admin_only(handler, event, data):
+    user = data.get("event_from_user")
+    chat = data.get("event_chat")
+    if not user or user.id != ADMIN_ID or (chat and chat.type != "private"):
+        return None
+    return await handler(event, data)
+
+
+@dp.callback_query.outer_middleware()
+async def always_answer(handler, event: CallbackQuery, data):
+    try:
+        return await handler(event, data)
+    finally:
+        try:
+            await event.answer()
+        except TelegramAPIError:
+            pass  # قبلاً پاسخ داده شده
+
+
+# ==================== فایل اکانت‌ها ====================
 def load_accounts() -> dict:
-    if not os.path.exists(ACCOUNTS_FILE):
-        with open(ACCOUNTS_FILE, "w", encoding="utf-8") as f:
-            json.dump({}, f)
+    if not ACCOUNTS_PATH.exists():
         return {}
     try:
-        with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if isinstance(data, dict):
-                return data
-            if isinstance(data, list):
-                return {
-                    item["name"]: item["token"]
-                    for item in data
-                    if isinstance(item, dict) and "name" in item and "token" in item
-                }
-            return {}
-    except Exception:
+        data = json.loads(ACCOUNTS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        # فایل خراب را نگه می‌داریم تا با ذخیره بعدی از بین نرود
+        backup = ACCOUNTS_PATH.with_name(ACCOUNTS_PATH.name + ".broken")
+        os.replace(ACCOUNTS_PATH, backup)
+        logging.error("accounts file is corrupted, moved to %s", backup)
         return {}
+    if isinstance(data, list):
+        return {i["name"]: i["token"] for i in data if isinstance(i, dict) and "name" in i and "token" in i}
+    return data if isinstance(data, dict) else {}
 
 
-def save_account(name: str, token: str):
-    data = load_accounts()
-    data[name] = token
-    with open(ACCOUNTS_FILE, "w", encoding="utf-8") as f:
+def write_accounts(data: dict):
+    tmp = ACCOUNTS_PATH.with_name(ACCOUNTS_PATH.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, ACCOUNTS_PATH)
 
 
-def delete_account_from_file(name: str):
-    data = load_accounts()
-    if name in data:
-        del data[name]
-        with open(ACCOUNTS_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+def acc_key(name: str) -> str:
+    return hashlib.sha1(name.encode()).hexdigest()[:16]
 
 
-def get_active_token(user_id: int) -> str | None:
-    cache = user_cache.setdefault(user_id, {})
-    active_name = cache.get("active_acc")
+def find_account(key: str) -> str | None:
+    return next((n for n in load_accounts() if acc_key(n) == key), None)
+
+
+def active_account(uid: int) -> str | None:
+    cache = cache_of(uid)
     accounts = load_accounts()
+    name = cache.get("active_acc")
+    if name in accounts:
+        return name
+    name = next(iter(accounts)) if len(accounts) == 1 else None
+    cache["active_acc"] = name
+    return name
 
-    if active_name and active_name in accounts:
-        return accounts[active_name]
 
-    if active_name and active_name not in accounts:
-        cache["active_acc"] = None
+def set_active(uid: int, name: str | None):
+    # داده‌های دامنه متعلق به اکانت قبلی نباید باقی بماند
+    user_cache[uid] = {"active_acc": name}
 
-    if len(accounts) == 1:
-        only = next(iter(accounts.keys()))
-        cache["active_acc"] = only
-        return accounts[only]
 
+# ==================== Cloudflare API ====================
+class CFError(Exception):
+    pass
+
+
+async def cf_call(token: str, method: str, endpoint: str, data: dict | None = None, raw: bool = False):
+    headers = {"Authorization": f"Bearer {token}"}
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=25)) as s:
+            async with s.request(method, API_URL + endpoint, headers=headers, json=data) as r:
+                if raw and r.status == 200:
+                    return await r.text()
+                j = await r.json(content_type=None)
+    except asyncio.TimeoutError:
+        raise CFError("کلودفلر در زمان مقرر پاسخ نداد.")
+    except (ClientError, ValueError):
+        raise CFError("ارتباط با کلودفلر برقرار نشد یا پاسخ نامعتبر بود.")
+    if not isinstance(j, dict) or not j.get("success"):
+        errors = j.get("errors", []) if isinstance(j, dict) else []
+        raise CFError("\n".join(e.get("message", "") for e in errors) or "Cloudflare error")
+    return j if method == "GET" else j.get("result")
+
+
+async def cf_list(token: str, endpoint: str) -> list:
+    """همه صفحه‌ها را می‌خواند."""
+    items, page = [], 1
+    sep = "&" if "?" in endpoint else "?"
+    while True:
+        j = await cf_call(token, "GET", f"{endpoint}{sep}page={page}&per_page=50")
+        items += j["result"]
+        if page >= (j.get("result_info") or {}).get("total_pages", 1):
+            return items
+        page += 1
+
+
+def token_of(uid: int) -> str:
+    name = active_account(uid)
+    if not name:
+        raise CFError("هنوز اکانتی انتخاب نکرده‌اید. از «مدیریت اکانت‌ها» یکی را انتخاب کنید.")
+    return load_accounts()[name]
+
+
+def zone_of(uid: int) -> tuple[str, str]:
+    cache = cache_of(uid)
+    if "zone_id" not in cache:
+        raise CFError("اطلاعات دامنه منقضی شده است. دامنه را دوباره از لیست انتخاب کنید.")
+    return cache["zone_id"], cache["zone_name"]
+
+
+async def get_record(uid: int, rid: str) -> dict:
+    zid, _ = zone_of(uid)
+    return (await cf_call(token_of(uid), "GET", f"/zones/{zid}/dns_records/{rid}"))["result"]
+
+
+# ==================== اعتبارسنجی ====================
+HOST_RE = re.compile(r"^[\w-]+(\.[\w-]+)+\.?$")
+
+
+def check_content(rtype: str, value: str) -> str | None:
+    """در صورت مشکل، متن خطا را برمی‌گرداند."""
+    if not value:
+        return "مقدار خالی است."
+    if rtype in ("A", "AAAA"):
+        version = 4 if rtype == "A" else 6
+        try:
+            ok = ipaddress.ip_address(value).version == version
+        except ValueError:
+            ok = False
+        return None if ok else f"برای رکورد {rtype} یک آدرس IPv{version} معتبر بفرستید."
+    if rtype in ("CNAME", "MX", "NS"):
+        try:
+            ipaddress.ip_address(value)
+            return f"رکورد {rtype} به نام دامنه نیاز دارد، نه IP."
+        except ValueError:
+            pass
+        if value != "@" and not HOST_RE.match(value):
+            return "نام دامنه معتبر نیست. مثال: host.example.com"
     return None
+
+
+def parse_ttl(value: str) -> int | None:
+    if not value.isdigit():
+        return None
+    ttl = int(value)
+    return ttl if ttl == 1 or 30 <= ttl <= 86400 else None
+
+
+def parse_priority(value: str) -> int | None:
+    return int(value) if value.isdigit() and int(value) <= 65535 else None
+
+
+CONTENT_HINT = {
+    "A": "192.0.2.1", "AAAA": "2001:db8::1", "CNAME": "target.example.com",
+    "TXT": "v=spf1 -all", "MX": "mail.example.com", "NS": "ns1.example.com",
+}
+TTL_PROMPT = "عدد 1 (اتوماتیک) یا بین 30 تا 86400 ثانیه:"
 
 
 # ==================== FSM ====================
@@ -90,820 +255,690 @@ class RecordForm(StatesGroup):
     type = State()
     name = State()
     content = State()
+    priority = State()
     ttl = State()
     proxied = State()
 
 
-class EditField(StatesGroup):
-    value = State()   # ویرایش تک‌فیلدی رکورد (نام/مقدار/TTL)
+class EditForm(StatesGroup):
+    value = State()
+    retype_content = State()
+    retype_priority = State()
 
 
-# ==================== UI کمکی ====================
-def header(title: str, user_id: int | None = None) -> str:
-    if user_id is not None:
-        acc_name = user_cache.get(user_id, {}).get("active_acc") or "انتخاب نشده"
-    else:
-        acc_name = "..."
+class SearchForm(StatesGroup):
+    query = State()
+
+
+# ==================== منوها ====================
+def header(title: str, uid: int) -> str:
+    name = cache_of(uid).get("active_acc") or "انتخاب نشده"
     return (
-        f"<b>☁️ Cloudflare Manager | {title}</b>\n"
-        f"👤 اکانت فعال: <code>{acc_name}</code>\n"
-        f"━━━━━━━━━━━━━━━━\n"
+        f"<b>☁️ Cloudflare Manager | {esc(title)}</b>\n"
+        f"👤 اکانت فعال: <code>{esc(name)}</code>\n"
+        "━━━━━━━━━━━━━━━━\n"
     )
 
 
-def back_btn(target: str = "home", refresh: str | None = None):
-    kb = InlineKeyboardBuilder()
-    if refresh:
-        kb.button(text=f"{ICONS['REFRESH']} بروزرسانی", callback_data=refresh)
-    kb.button(text=f"{ICONS['BACK']} بازگشت", callback_data=target)
-    return kb.as_markup()
+def main_menu():
+    return keyboard(
+        [(f"{icon('ZONES')} دامنه‌های من", "zones"), (f"{icon('ACCOUNTS')} مدیریت اکانت‌ها", "accounts")],
+        [(f"{icon('STATS')} آمار پیشرفته", "stats"), (f"{icon('HELP')} راهنما", "help")],
+        [(f"{icon('LOGOUT')} خروج / تغییر اکانت", "logout")],
+    )
 
 
-def get_main_menu():
-    kb = InlineKeyboardBuilder()
-    kb.button(text=f"{ICONS['ZONES']} دامنه‌های من", callback_data="zones_list")
-    kb.button(text=f"{ICONS['ACCOUNTS']} مدیریت اکانت‌ها", callback_data="acc_manage")
-    kb.button(text=f"{ICONS['STATS']} آمار پیشرفته", callback_data="global_stats")
-    kb.button(text=f"{ICONS['HELP']} راهنما", callback_data="help")
-    kb.button(text=f"{ICONS['LOGOUT']} خروج / تغییر اکانت", callback_data="logout_action")
-    kb.adjust(2, 2, 1)
-    return kb.as_markup()
+async def send_home(event, uid: int):
+    active_account(uid)
+    if load_accounts():
+        return await show(event, header("منوی اصلی", uid) + "یک گزینه را انتخاب کنید:", main_menu())
+    await show(
+        event,
+        "👋 <b>سلام مدیر!</b>\n\nهنوز هیچ اکانت کلودفلری اضافه نشده است.\nبرای شروع، یک توکن اضافه کنید.",
+        keyboard([(f"{icon('ADD')} افزودن اولین اکانت", "acc_add")], [("🎓 آموزش دریافت توکن", "tutorial")]),
+    )
 
 
-# ==================== Cloudflare API ====================
-async def cf_request(user_id: int, method: str, endpoint: str, data: dict | None = None):
-    token = get_active_token(user_id)
-    if not token:
-        raise Exception("NO_ACCOUNT_SELECTED")
-
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-    }
-
-    async with ClientSession() as s:
-        async with s.request(method, API_URL + endpoint, headers=headers, json=data, timeout=25) as r:
-            j = await r.json()
-            if not j.get("success"):
-                msgs = [e.get("message") for e in j.get("errors", [])]
-                raise Exception("\n".join(msgs) or "Cloudflare error")
-            return j["result"]
-
-
-# ==================== /start ====================
-@dp.message(Command("start"))
+@dp.message(Command("start", "cancel"))
 async def cmd_start(m: Message, state: FSMContext):
-    if m.from_user.id != ADMIN_ID:
-        return
-
     await state.clear()
-    user_cache.setdefault(m.from_user.id, {})
-
-    accounts = load_accounts()
-    if not accounts:
-        kb = InlineKeyboardBuilder()
-        kb.button(text=f"{ICONS['ADD']} افزودن اولین اکانت", callback_data="acc_add")
-        kb.button(text="🎓 آموزش دریافت توکن", callback_data="tutorial")
-        kb.adjust(1)
-        await m.answer(
-            "👋 <b>سلام مدیر!</b>\n\n"
-            "هنوز هیچ اکانت کلودفلری اضافه نشده است.\n"
-            "برای شروع، باید یک توکن اضافه کنید.",
-            reply_markup=kb.as_markup(),
-        )
-    else:
-        _ = get_active_token(m.from_user.id)
-        await m.answer(
-            header("داشبورد", m.from_user.id) + "به پنل مدیریت خوش آمدید.",
-            reply_markup=get_main_menu(),
-        )
+    await send_home(m, m.from_user.id)
 
 
 @dp.callback_query(F.data == "home")
-async def go_home(cb: CallbackQuery, state: FSMContext | None = None):
-    if state:
-        await state.clear()
-    text = header("منوی اصلی", cb.from_user.id) + "یک گزینه را انتخاب کنید:"
-    try:
-        await cb.message.edit_text(text, reply_markup=get_main_menu())
-    except TelegramBadRequest as e:
-        if "message is not modified" in str(e):
-            await cb.answer()
-        else:
-            raise
+async def go_home(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await send_home(cb, cb.from_user.id)
 
 
-# ==================== Logout ====================
-@dp.callback_query(F.data == "logout_action")
-async def logout_process(cb: CallbackQuery):
-    user_cache.setdefault(cb.from_user.id, {})["active_acc"] = None
-    await cb.answer("از اکانت فعلی خارج شدید.", show_alert=False)
-    await accounts_menu(cb)
+@dp.callback_query(F.data == "noop")
+async def noop(cb: CallbackQuery):
+    pass
 
 
-# ==================== Help ====================
+@dp.callback_query(F.data == "logout")
+async def logout(cb: CallbackQuery, state: FSMContext):
+    set_active(cb.from_user.id, None)
+    await state.clear()
+    await cb.answer("از اکانت فعلی خارج شدید.")
+    await render_accounts(cb, auto_select=False)
+
+
 @dp.callback_query(F.data == "help")
 async def help_menu(cb: CallbackQuery):
-    text = (
-        "<b>ℹ️ راهنمای استفاده از ربات</b>\n"
-        "━━━━━━━━━━━━━━━━\n\n"
-        f"<b>{ICONS['ZONES']} دامنه‌های من:</b>\n"
-        "لیست دامنه‌های متصل به اکانت فعال را می‌بینید.\n\n"
-        f"<b>{ICONS['ACCOUNTS']} مدیریت اکانت‌ها:</b>\n"
-        "اکانت‌های مختلف Cloudflare را اضافه/حذف و بین آن‌ها جابه‌جا کنید.\n\n"
-        f"<b>{ICONS['STATS']} آمار پیشرفته:</b>\n"
-        "نمای کلی تعداد دامنه‌ها، فعال و در انتظار.\n\n"
-        f"<b>{ICONS['LOGOUT']} خروج / تغییر اکانت:</b>\n"
-        "برای خارج شدن از اکانت فعلی و انتخاب حساب دیگر."
-    )
-    await cb.message.edit_text(header("راهنما", cb.from_user.id) + text, reply_markup=back_btn())
+    await show(cb, header("راهنما", cb.from_user.id) + (
+        "• <b>دامنه‌های من:</b> رکوردها را ببینید، جستجو و فیلتر کنید، بسازید، ویرایش و حذف کنید.\n"
+        "• <b>تغییر نوع:</b> از صفحه رکورد، نوع آن را عوض کنید (مثلاً A به CNAME).\n"
+        "• <b>خروجی BIND:</b> از همه رکوردهای دامنه فایل پشتیبان بگیرید.\n"
+        "• <b>/cancel:</b> لغو عملیات جاری."
+    ), back_btn())
 
 
-# ==================== Tutorial ====================
 @dp.callback_query(F.data == "tutorial")
-async def show_tutorial(cb: CallbackQuery):
-    text = (
-        "<b>🎓 آموزش دریافت توکن Cloudflare (API Token)</b>\n"
-        "━━━━━━━━━━━━━━━━\n\n"
-        "1️⃣ وارد <a href='https://dash.cloudflare.com'>Cloudflare.com</a> شوید.\n"
+async def tutorial(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show(cb, (
+        "<b>🎓 آموزش دریافت API Token</b>\n━━━━━━━━━━━━━━━━\n\n"
+        "1️⃣ وارد <a href='https://dash.cloudflare.com'>dash.cloudflare.com</a> شوید.\n"
         "2️⃣ My Profile → API Tokens → Create Token\n"
-        "3️⃣ قالب Edit zone DNS را Use template کنید.\n"
-        "4️⃣ Zone Resources را روی All zones بگذارید.\n"
+        "3️⃣ قالب Edit zone DNS را انتخاب کنید.\n"
+        "4️⃣ در Zone Resources دامنه‌های موردنظر را انتخاب کنید.\n"
         "5️⃣ Continue to summary → Create Token\n"
-        "6️⃣ توکن را کپی کنید و در ربات وارد کنید."
-    )
-    kb = InlineKeyboardBuilder()
-    kb.button(text=f"{ICONS['ADD']} افزودن اکانت", callback_data="acc_add")
-    kb.button(text=f"{ICONS['BACK']} منوی اصلی", callback_data="home")
-    kb.adjust(1)
-    await cb.message.edit_text(text, reply_markup=kb.as_markup(), disable_web_page_preview=True)
+        "6️⃣ توکن را کپی و در ربات وارد کنید."
+    ), keyboard([(f"{icon('ADD')} افزودن اکانت", "acc_add")], [(f"{icon('BACK')} منوی اصلی", "home")]))
 
 
-# ==================== مدیریت اکانت‌ها ====================
-@dp.callback_query(F.data == "acc_manage")
-async def accounts_menu(cb: CallbackQuery):
-    user_id = cb.from_user.id
-    _ = get_active_token(user_id)
-
+# ==================== اکانت‌ها ====================
+async def render_accounts(cb: CallbackQuery, auto_select: bool = True):
+    uid = cb.from_user.id
+    active = active_account(uid) if auto_select else cache_of(uid).get("active_acc")
     accounts = load_accounts()
-    active = user_cache.get(user_id, {}).get("active_acc")
-
-    kb = InlineKeyboardBuilder()
-    cache = user_cache.setdefault(user_id, {})
-
-    if not accounts:
-        msg = f"{ICONS['WARNING']} لیست اکانت‌ها خالی است."
-        cache["acc_index_map"] = {}
-    else:
-        msg = (
-            f"{ICONS['ACCOUNTS']} <b>لیست حساب‌های متصل شده:</b>\n"
-            "روی نام برای ورود، روی حذف برای پاک‌کردن کلیک کنید:\n"
-        )
-        acc_names = list(accounts.keys())
-        cache["acc_index_map"] = {str(i): name for i, name in enumerate(acc_names)}
-
-        for i, name in enumerate(acc_names):
-            idx = str(i)
-            status_icon = "🔵" if name == active else "⚪️"
-            kb.button(text=f"{status_icon} {name}", callback_data=f"accsel#{idx}")
-            kb.button(text=f"{ICONS['DELETE']} حذف", callback_data=f"accdel#{idx}")
-        kb.adjust(2)
-
-    kb.row(InlineKeyboardButton(text=f"{ICONS['ADD']} افزودن اکانت جدید", callback_data="acc_add"))
-    kb.row(InlineKeyboardButton(text=f"{ICONS['BACK']} بازگشت به خانه", callback_data="home"))
-
-    text = header("مدیریت حساب‌ها", user_id) + msg
-    markup = kb.as_markup()
-    try:
-        await cb.message.edit_text(text, reply_markup=markup)
-    except TelegramBadRequest as e:
-        if "message is not modified" in str(e):
-            await cb.answer()
-        else:
-            raise
+    rows = [
+        [(f"{'🔵' if n == active else '⚪️'} {n}", f"accsel:{acc_key(n)}"),
+         (f"{icon('DELETE')} حذف", f"accdel:{acc_key(n)}")]
+        for n in accounts
+    ]
+    rows.append([(f"{icon('ADD')} افزودن اکانت جدید", "acc_add")])
+    rows.append([(f"{icon('BACK')} بازگشت به خانه", "home")])
+    msg = "روی نام برای ورود و روی حذف برای پاک‌کردن بزنید:" if accounts else "لیست اکانت‌ها خالی است."
+    await show(cb, header("مدیریت حساب‌ها", uid) + msg, keyboard(*rows))
 
 
-# --- افزودن اکانت ---
+@dp.callback_query(F.data == "accounts")
+async def accounts_menu(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await render_accounts(cb)
+
+
+@dp.callback_query(F.data.startswith("accsel:"))
+async def acc_select(cb: CallbackQuery, state: FSMContext):
+    name = find_account(cb.data.split(":", 1)[1])
+    if not name:
+        return await cb.answer("اکانت پیدا نشد.", show_alert=True)
+    await state.clear()
+    set_active(cb.from_user.id, name)
+    await cb.answer(f"اکانت «{short(name, 50)}» فعال شد")
+    await render_accounts(cb)
+
+
+@dp.callback_query(F.data.startswith("accdel:"))
+async def acc_delete_ask(cb: CallbackQuery):
+    key = cb.data.split(":", 1)[1]
+    name = find_account(key)
+    if not name:
+        return await cb.answer("اکانت پیدا نشد.", show_alert=True)
+    await show(cb, f"⚠️ از حذف اکانت «<b>{esc(name)}</b>» مطمئن هستید؟", keyboard(
+        [(f"{icon('CONFIRM')} بله، حذف کن", f"accdelok:{key}"), (f"{icon('CANCEL')} انصراف", "accounts")]
+    ))
+
+
+@dp.callback_query(F.data.startswith("accdelok:"))
+async def acc_delete(cb: CallbackQuery):
+    uid = cb.from_user.id
+    name = find_account(cb.data.split(":", 1)[1])
+    if not name:
+        return await cb.answer("اکانت پیدا نشد.", show_alert=True)
+    accounts = load_accounts()
+    del accounts[name]
+    write_accounts(accounts)
+    if cache_of(uid).get("active_acc") == name:
+        set_active(uid, None)
+    await render_accounts(cb)
+
+
 @dp.callback_query(F.data == "acc_add")
-async def acc_add_start(cb: CallbackQuery, state: FSMContext):
+async def acc_add(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
     await state.set_state(AccountForm.name)
-    await cb.message.edit_text(
-        "✍️ <b>نام اکانت را وارد کنید:</b>\nمثال: شخصی، شرکت، مشتری 1",
-        reply_markup=back_btn("acc_manage"),
-    )
+    await show(cb, "✍️ <b>نام اکانت را وارد کنید:</b>\nمثال: شخصی، شرکت", back_btn("accounts"))
 
 
-@dp.message(AccountForm.name)
+@dp.message(AccountForm.name, F.text)
 async def acc_add_name(m: Message, state: FSMContext):
-    await state.update_data(name=m.text.strip())
+    name = m.text.strip()
+    if not name or name.startswith("/") or len(name) > 40:
+        return await m.answer("نام باید بین 1 تا 40 کاراکتر باشد و با / شروع نشود.")
+    if name in load_accounts():
+        return await m.answer("اکانتی با این نام وجود دارد. نام دیگری بفرستید.")
+    await state.update_data(name=name)
     await state.set_state(AccountForm.token)
-
-    kb = InlineKeyboardBuilder()
-    kb.button(text="🎓 آموزش دریافت توکن", callback_data="tutorial")
-    kb.button(text=f"{ICONS['CANCEL']} انصراف", callback_data="acc_manage")
-    kb.adjust(1, 1)
-
-    await m.answer(
-        f"{ICONS['KEY']} <b>حالا API Token را ارسال کنید:</b>\n"
-        "اگر نمی‌دانید از کجا توکن بگیرید، روی «آموزش دریافت توکن» بزنید.",
-        reply_markup=kb.as_markup()
-    )
+    await m.answer(f"{icon('KEY')} <b>حالا API Token را ارسال کنید:</b>",
+                   reply_markup=keyboard([(f"{icon('CANCEL')} انصراف", "accounts")]))
 
 
-@dp.message(AccountForm.token)
+@dp.message(AccountForm.token, F.text)
 async def acc_add_token(m: Message, state: FSMContext):
-    data = await state.get_data()
-    name = data["name"]
+    name = (await state.get_data())["name"]
     token = m.text.strip()
     try:
-        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-        async with ClientSession() as s:
-            async with s.get(API_URL + "/user/tokens/verify", headers=headers) as r:
-                j = await r.json()
-                if not j.get("success") or j.get("result", {}).get("status") != "active":
-                    raise Exception("Invalid Token")
-        save_account(name, token)
-        user_cache.setdefault(m.from_user.id, {})["active_acc"] = name
-        await state.clear()
-        await m.answer(
-            f"{ICONS['SUCCESS']} اکانت <b>{name}</b> با موفقیت اضافه و فعال شد.",
-            reply_markup=get_main_menu(),
-        )
-    except Exception:
-        await m.answer(
-            f"{ICONS['ERROR']} <b>توکن نامعتبر است!</b>\n"
-            "مطمئن شوید توکن درست کپی شده و دوباره ارسال کنید."
-        )
-
-
-# --- انتخاب اکانت بر اساس index ---
-@dp.callback_query(F.data.startswith("accsel#"))
-async def acc_select(cb: CallbackQuery, state: FSMContext):
-    user_id = cb.from_user.id
-    idx = cb.data.split("#", 1)[1]
-    cache = user_cache.setdefault(user_id, {})
-    name = cache.get("acc_index_map", {}).get(idx)
-
-    if not name:
-        return await cb.answer("اکانت پیدا نشد، منو را رفرش کنید.", show_alert=True)
-
-    # اگر همین اکانت الان فعال است، فقط پیام بده و صفحه را دست نزن
-    if cache.get("active_acc") == name:
-        return await cb.answer("این اکانت در حال حاضر فعال است.", show_alert=False)
-
-    cache["active_acc"] = name
+        await m.delete()  # توکن در تاریخچه چت نماند
+    except TelegramAPIError:
+        pass
+    try:
+        # با لیست دامنه‌ها بررسی می‌کنیم تا توکن‌های ساخته‌شده در سطح Account هم پذیرفته شوند
+        await cf_call(token, "GET", "/zones?per_page=5")
+    except CFError as e:
+        return await m.answer(f"{icon('ERROR')} <b>توکن پذیرفته نشد:</b>\n{esc(e)}\nدوباره ارسال کنید یا /cancel بزنید.")
+    accounts = load_accounts()
+    accounts[name] = token
+    write_accounts(accounts)
+    set_active(m.from_user.id, name)
     await state.clear()
-    await cb.answer(f"اکانت «{name}» فعال شد {ICONS['SUCCESS']}", show_alert=False)
-    await accounts_menu(cb)
+    await m.answer(f"{icon('SUCCESS')} اکانت <b>{esc(name)}</b> اضافه و فعال شد.", reply_markup=main_menu())
 
 
-# --- حذف اکانت: مرحله سؤال ---
-@dp.callback_query(F.data.startswith("accdel#"))
-async def acc_delete_ask(cb: CallbackQuery):
-    user_id = cb.from_user.id
-    idx = cb.data.split("#", 1)[1]
-    cache = user_cache.setdefault(user_id, {})
-    name = cache.get("acc_index_map", {}).get(idx)
-
-    if not name:
-        return await cb.answer("اکانت پیدا نشد، منو را رفرش کنید.", show_alert=True)
-
-    kb = InlineKeyboardBuilder()
-    kb.button(
-        text=f"{ICONS['CONFIRM']} بله، حذف کن",
-        callback_data=f"accdelc#{idx}",
-    )
-    kb.button(
-        text=f"{ICONS['CANCEL']} انصراف",
-        callback_data="acc_manage",
-    )
-    kb.adjust(2)
-
-    await cb.message.edit_text(
-        header("حذف اکانت", user_id)
-        + f"⚠️ آیا از حذف اکانت «<b>{name}</b>» مطمئن هستید؟",
-        reply_markup=kb.as_markup(),
-    )
-
-
-# --- حذف اکانت: مرحله تأیید ---
-@dp.callback_query(F.data.startswith("accdelc#"))
-async def acc_delete_confirm(cb: CallbackQuery):
-    user_id = cb.from_user.id
-    idx = cb.data.split("#", 1)[1]
-    cache = user_cache.setdefault(user_id, {})
-    name = cache.get("acc_index_map", {}).get(idx)
-
-    if not name:
-        return await cb.answer("اکانت پیدا نشد، منو را رفرش کنید.", show_alert=True)
-
-    delete_account_from_file(name)
-
-    if cache.get("active_acc") == name:
-        accounts = load_accounts()
-        if len(accounts) == 1:
-            cache["active_acc"] = next(iter(accounts.keys()))
-        elif accounts:
-            cache["active_acc"] = None
-        else:
-            cache["active_acc"] = None
-
-    await cb.answer(f"اکانت «{name}» حذف شد.", show_alert=False)
-    await accounts_menu(cb)
-
-
-# ==================== آمار پیشرفته ====================
-@dp.callback_query(F.data == "global_stats")
-async def global_stats(cb: CallbackQuery):
+# ==================== آمار ====================
+@dp.callback_query(F.data == "stats")
+async def stats(cb: CallbackQuery):
     accounts = load_accounts()
     if not accounts:
         return await cb.answer("هیچ اکانتی وجود ندارد.", show_alert=True)
-
-    await cb.message.edit_text(f"{ICONS['SPINNER']} در حال دریافت اطلاعات...")
-
-    report = ""
-    total_zones = 0
-    total_active = 0
-    total_pending = 0
-    acc_count = 0
-
+    await show(cb, f"{icon('SPINNER')} در حال دریافت اطلاعات...")
+    total = active = 0
+    lines = []
     for name, token in accounts.items():
-        acc_count += 1
         try:
-            headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-            async with ClientSession() as s:
-                async with s.get(API_URL + "/zones?per_page=50", headers=headers) as r:
-                    res = await r.json()
-                    if res.get("success"):
-                        zones = res["result"]
-                        count = len(zones)
-                        active_z = sum(1 for z in zones if z["status"] == "active")
-                        pending_z = count - active_z
-
-                        total_zones += count
-                        total_active += active_z
-                        total_pending += pending_z
-
-                        report += (
-                            f"🔹 <b>{name}:</b>\n"
-                            f"   ├ کل دامنه‌ها: {count}\n"
-                            f"   ├ {ICONS['ACTIVE']} فعال: {active_z}\n"
-                            f"   └ {ICONS['PENDING']} در انتظار: {pending_z}\n\n"
-                        )
-                    else:
-                        report += f"🔹 <b>{name}:</b> {ICONS['ERROR']} توکن منقضی/نامعتبر\n\n"
-        except Exception:
-            report += f"🔹 <b>{name}:</b> {ICONS['ERROR']} خطا در اتصال\n\n"
-
-    txt = (
-        header("گزارش جامع", cb.from_user.id)
-        + f"📈 <b>خلاصه وضعیت:</b>\n"
-        f"👥 تعداد اکانت‌ها: {acc_count}\n"
-        f"🌍 مجموع دامنه‌ها: {total_zones}\n"
-        f"{ICONS['ACTIVE']} مجموع فعال: {total_active}\n"
-        f"{ICONS['WARNING']} مجموع در انتظار: {total_pending}\n"
-        "━━━━━━━━━━━━━━━━\n"
-        + report
+            zones = await cf_list(token, "/zones")
+        except CFError as e:
+            lines.append(f"🔹 <b>{esc(name)}:</b> {icon('ERROR')} {esc(short(str(e), 80))}")
+            continue
+        ok = sum(z["status"] == "active" for z in zones)
+        total += len(zones)
+        active += ok
+        lines.append(f"🔹 <b>{esc(name)}:</b> {len(zones)} دامنه ({ok} فعال، {len(zones) - ok} غیرفعال)")
+    text = header("گزارش جامع", cb.from_user.id) + (
+        f"👥 اکانت‌ها: {len(accounts)}\n🌍 دامنه‌ها: {total}\n"
+        f"{icon('ACTIVE')} فعال: {active}\n{icon('WARNING')} غیرفعال: {total - active}\n━━━━━━━━━━━━━━━━\n"
     )
-    await cb.message.edit_text(txt, reply_markup=back_btn())
+    for line in lines:
+        if len(text) + len(line) > 3900:
+            text += "…"
+            break
+        text += line + "\n"
+    await show(cb, text, back_btn())
 
 
-# ==================== لیست دامنه‌ها ====================
-@dp.callback_query(F.data == "zones_list")
-async def list_zones_start(cb: CallbackQuery):
-    try:
-        zones = await cf_request(cb.from_user.id, "GET", "/zones?per_page=50")
-        user_cache.setdefault(cb.from_user.id, {})["zones"] = zones
-        await render_zones_page(cb, 0)
-    except Exception as e:
-        if "NO_ACCOUNT_SELECTED" in str(e):
-            await cb.message.edit_text(
-                "⚠️ هنوز اکانتی انتخاب نکرده‌اید.\nلطفاً یک اکانت را انتخاب کنید:",
-                reply_markup=back_btn("acc_manage"),
-            )
-        else:
-            await cb.message.edit_text(f"{ICONS['ERROR']} خطا: {e}", reply_markup=back_btn())
-
-
-async def render_zones_page(cb: CallbackQuery, page: int):
-    zones = user_cache.get(cb.from_user.id, {}).get("zones", [])
-    if not zones:
-        return await cb.message.edit_text(
-            header("دامنه‌ها", cb.from_user.id) + "❌ هیچ دامنه‌ای در این اکانت یافت نشد.",
-            reply_markup=back_btn(),
-        )
-
-    per_page = 6
-    max_page = (len(zones) - 1) // per_page
-    start = page * per_page
-    end = start + per_page
-    slice_z = zones[start:end]
-
-    kb = InlineKeyboardBuilder()
-    for z in slice_z:
-        status_icon = "🟢" if z["status"] == "active" else "🟠"
-        kb.button(text=f"{status_icon} {z['name']}", callback_data=f"zone_{z['id']}")
-    kb.adjust(1)
-
-    nav = []
+# ==================== دامنه‌ها ====================
+def pager(page: int, total_pages: int, prefix: str) -> list:
+    row = []
     if page > 0:
-        nav.append(InlineKeyboardButton(text="◀️ قبلی", callback_data=f"zpage_{page-1}"))
-    nav.append(InlineKeyboardButton(text=f"{page+1}/{max_page+1}", callback_data="noop"))
-    if end < len(zones):
-        nav.append(InlineKeyboardButton(text="بعدی ▶️", callback_data=f"zpage_{page+1}"))
-    if nav:
-        kb.row(*nav)
-
-    kb.row(InlineKeyboardButton(text=f"{ICONS['BACK']} منوی اصلی", callback_data="home"))
-
-    await cb.message.edit_text(
-        header("انتخاب دامنه", cb.from_user.id) + "دامنه مورد نظر را انتخاب کنید:",
-        reply_markup=kb.as_markup(),
-    )
+        row.append(("◀️ قبلی", f"{prefix}:{page - 1}"))
+    row.append((f"{page + 1}/{total_pages}", "noop"))
+    if page + 1 < total_pages:
+        row.append(("بعدی ▶️", f"{prefix}:{page + 1}"))
+    return row
 
 
-@dp.callback_query(F.data.startswith("zpage_"))
-async def zone_pagination(cb: CallbackQuery):
-    page = int(cb.data.split("_")[1])
-    await render_zones_page(cb, page)
-
-
-# ==================== لیست رکوردهای DNS ====================
-@dp.callback_query(F.data.startswith("zone_"))
-async def list_records(cb: CallbackQuery):
-    zone_id = cb.data.split("_")[1]
+async def render_zones(cb: CallbackQuery, page: int):
     uid = cb.from_user.id
-
-    zones = user_cache.get(uid, {}).get("zones", [])
-    zobj = next((z for z in zones if z["id"] == zone_id), None)
-    zone_name = zobj["name"] if zobj else "Unknown"
-
-    cache = user_cache.setdefault(uid, {})
-    cache["curr_zone_id"] = zone_id
-    cache["curr_zone_name"] = zone_name
-
-    msg = await cb.message.edit_text(f"{ICONS['SPINNER']} دریافت رکوردهای {zone_name}...")
-
-    try:
-        records = await cf_request(uid, "GET", f"/zones/{zone_id}/dns_records?per_page=100")
-        cache["records"] = records
-
-        kb = InlineKeyboardBuilder()
-        kb.button(text=f"{ICONS['ADD']} ثبت رکورد جدید", callback_data="new_rec_type")
-
-        for r in records:
-            proxy_icon = get_proxy_icon(r.get("proxied"))
-            type_icon = ICONS.get(r["type"], ICONS["DEFAULT"])
-            clean_name = r["name"].replace(f".{zone_name}", "").replace(zone_name, "@") or "@"
-            val_short = (r["content"][:15] + "..") if len(r["content"]) > 15 else r["content"]
-            kb.button(text=f"{type_icon} {clean_name} ➜ {val_short} {proxy_icon}", callback_data=f"rec_{r['id']}")
-
-        kb.adjust(1)
-        kb.row(InlineKeyboardButton(text=f"{ICONS['REFRESH']} رفرش لیست", callback_data=f"zone_{zone_id}"))
-        kb.row(InlineKeyboardButton(text=f"{ICONS['BACK']} لیست دامنه‌ها", callback_data="zones_list"))
-
-        await msg.edit_text(
-            header(f"مدیریت {zone_name}", uid)
-            + f"تعداد رکوردها: {len(records)}\nبرای ویرایش روی رکورد کلیک کنید.",
-            reply_markup=kb.as_markup(),
-        )
-    except Exception as e:
-        await msg.edit_text(f"{ICONS['ERROR']} خطا: {e}", reply_markup=back_btn("zones_list"))
+    zones = cache_of(uid).get("zones", [])
+    if not zones:
+        return await show(cb, header("دامنه‌ها", uid) + "❌ دامنه‌ای یافت نشد.", back_btn())
+    pages = (len(zones) - 1) // ZONES_PER_PAGE + 1
+    page = min(max(page, 0), pages - 1)
+    part = zones[page * ZONES_PER_PAGE:(page + 1) * ZONES_PER_PAGE]
+    rows = [[(f"{'🟢' if z['status'] == 'active' else '🟠'} {z['name']}", f"zone:{z['id']}")] for z in part]
+    rows.append(pager(page, pages, "zpage"))
+    rows.append([(f"{icon('BACK')} منوی اصلی", "home")])
+    await show(cb, header("انتخاب دامنه", uid) + "دامنه مورد نظر را انتخاب کنید:", keyboard(*rows))
 
 
-# ==================== افزودن رکورد ====================
-@dp.callback_query(F.data == "new_rec_type")
-async def add_step1_type(cb: CallbackQuery, state: FSMContext):
+@dp.callback_query(F.data == "zones")
+async def zones_list(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    uid = cb.from_user.id
+    token = token_of(uid)
+    cache_of(uid)["zones"] = await cf_list(token, "/zones")
+    await render_zones(cb, 0)
+
+
+@dp.callback_query(F.data.startswith("zpage:"))
+async def zone_page(cb: CallbackQuery):
+    await render_zones(cb, int(cb.data.split(":")[1]))
+
+
+# ==================== رکوردها ====================
+def short_name(name: str, zone: str) -> str:
+    if name == zone:
+        return "@"
+    return name.removesuffix(f".{zone}")
+
+
+def visible_records(cache: dict) -> list:
+    records = cache.get("records", [])
+    if cache.get("filter"):
+        records = [r for r in records if r["type"] == cache["filter"]]
+    q = cache.get("query", "").lower()
+    if q:
+        records = [r for r in records if q in r["name"].lower() or q in r.get("content", "").lower()]
+    return records
+
+
+async def render_records(event, uid: int, page: int = 0):
+    cache = cache_of(uid)
+    _, zone = zone_of(uid)
+    records = visible_records(cache)
+    pages = max(len(records) - 1, 0) // RECORDS_PER_PAGE + 1
+    page = min(max(page, 0), pages - 1)
+    cache["page"] = page
+
+    rows = [[(f"{icon('ADD')} رکورد جدید", "new"), ("🔍 جستجو", "search"),
+             (f"🧩 {cache.get('filter') or 'همه'}", "filter")]]
+    for r in records[page * RECORDS_PER_PAGE:(page + 1) * RECORDS_PER_PAGE]:
+        proxy = icon("PROXIED") if r.get("proxied") else icon("DNS_ONLY")
+        label = f"{r['type']} {short(short_name(r['name'], zone), 25)} ➜ {short(r.get('content', ''), 18)} {proxy}"
+        rows.append([(label, f"rec:{r['id']}")])
+    rows.append(pager(page, pages, "rpage"))
+    if cache.get("query"):
+        rows.append([("✖️ حذف جستجو", "search_clear")])
+    rows.append([(f"{icon('REFRESH')} رفرش", "reload"), ("📤 خروجی BIND", "export")])
+    rows.append([(f"{icon('BACK')} لیست دامنه‌ها", "zones")])
+
+    text = header(f"مدیریت {zone}", uid) + f"رکوردها: {len(records)} از {len(cache.get('records', []))}"
+    if cache.get("query"):
+        text += f"\n🔍 جستجو: <code>{esc(cache['query'])}</code>"
+    await show(event, text, keyboard(*rows))
+
+
+async def load_records(uid: int):
+    zid, _ = zone_of(uid)
+    cache_of(uid)["records"] = await cf_list(token_of(uid), f"/zones/{zid}/dns_records")
+
+
+@dp.callback_query(F.data.startswith("zone:"))
+async def open_zone(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    uid = cb.from_user.id
+    zid = cb.data.split(":")[1]
+    cache = cache_of(uid)
+    zone = next((z for z in cache.get("zones", []) if z["id"] == zid), None)
+    if not zone:
+        zone = (await cf_call(token_of(uid), "GET", f"/zones/{zid}"))["result"]
+    cache.update(zone_id=zid, zone_name=zone["name"], filter=None, query="")
+    await load_records(uid)
+    await render_records(cb, uid)
+
+
+@dp.callback_query(F.data.in_({"reload", "records"}))
+async def reload_records(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    uid = cb.from_user.id
+    await load_records(uid)
+    await render_records(cb, uid, cache_of(uid).get("page", 0))
+
+
+@dp.callback_query(F.data.startswith("rpage:"))
+async def record_page(cb: CallbackQuery):
+    await render_records(cb, cb.from_user.id, int(cb.data.split(":")[1]))
+
+
+@dp.callback_query(F.data == "filter")
+async def filter_menu(cb: CallbackQuery):
+    zone_of(cb.from_user.id)
+    types = [(t, f"setfilter:{t}") for t in RECORD_TYPES]
+    await show(cb, "نمایش کدام نوع رکورد؟", keyboard(types[:3], types[3:], [("همه", "setfilter:")]))
+
+
+@dp.callback_query(F.data.startswith("setfilter:"))
+async def set_filter(cb: CallbackQuery):
+    cache_of(cb.from_user.id)["filter"] = cb.data.split(":")[1] or None
+    await render_records(cb, cb.from_user.id)
+
+
+@dp.callback_query(F.data == "search")
+async def search_start(cb: CallbackQuery, state: FSMContext):
+    zone_of(cb.from_user.id)
+    await state.set_state(SearchForm.query)
+    await show(cb, "🔍 بخشی از نام یا مقدار رکورد را بفرستید:", back_btn("records"))
+
+
+@dp.message(SearchForm.query, F.text)
+async def search_apply(m: Message, state: FSMContext):
+    await state.clear()
+    cache_of(m.from_user.id)["query"] = m.text.strip()
+    await render_records(m, m.from_user.id)
+
+
+@dp.callback_query(F.data == "search_clear")
+async def search_clear(cb: CallbackQuery):
+    cache_of(cb.from_user.id)["query"] = ""
+    await render_records(cb, cb.from_user.id)
+
+
+@dp.callback_query(F.data == "export")
+async def export_zone(cb: CallbackQuery):
+    uid = cb.from_user.id
+    zid, zone = zone_of(uid)
+    text = await cf_call(token_of(uid), "GET", f"/zones/{zid}/dns_records/export", raw=True)
+    await cb.message.answer_document(BufferedInputFile(text.encode(), filename=f"{zone}.txt"),
+                                     caption=f"پشتیبان رکوردهای {esc(zone)}")
+
+
+# ==================== ساخت رکورد ====================
+@dp.callback_query(F.data == "new")
+async def new_record(cb: CallbackQuery, state: FSMContext):
+    zid, zone = zone_of(cb.from_user.id)
+    await state.clear()
     await state.set_state(RecordForm.type)
-    kb = InlineKeyboardBuilder()
-    for t in ["A", "AAAA", "CNAME", "TXT", "MX", "NS"]:
-        kb.button(text=f"{ICONS.get(t, ICONS['TYPE'])} {t}", callback_data=f"settype_{t}")
-    kb.adjust(3)
-    kb.row(
-        InlineKeyboardButton(
-            text=f"{ICONS['CANCEL']} لغو",
-            callback_data=f"zone_{user_cache[cb.from_user.id]['curr_zone_id']}",
-        )
-    )
-    await cb.message.edit_text("1️⃣ <b>نوع رکورد</b> را انتخاب کنید:", reply_markup=kb.as_markup())
+    await state.update_data(zid=zid)
+    types = [(t, f"newtype:{t}") for t in RECORD_TYPES]
+    await show(cb, f"➕ رکورد جدید در <b>{esc(zone)}</b>\n1️⃣ نوع رکورد را انتخاب کنید:",
+               keyboard(types[:3], types[3:], [(f"{icon('CANCEL')} لغو", "records")]))
 
 
-@dp.callback_query(F.data.startswith("settype_"))
-async def add_step2_name(cb: CallbackQuery, state: FSMContext):
-    rtype = cb.data.split("_")[1]
+CANCEL_NEW = keyboard([("❌ لغو", "records")])
+
+
+@dp.callback_query(RecordForm.type, F.data.startswith("newtype:"))
+async def new_type(cb: CallbackQuery, state: FSMContext):
+    rtype = cb.data.split(":")[1]
     await state.update_data(type=rtype)
     await state.set_state(RecordForm.name)
-    await cb.message.edit_text(
-        f"{ICONS['TYPE']} نوع: <b>{rtype}</b>\n\n"
-        "2️⃣ <b>نام رکورد</b> را وارد کنید:\n"
-        "برای ریشه دامنه از <code>@</code> استفاده کنید.",
-        reply_markup=None,
-    )
+    await show(cb, f"نوع: <b>{rtype}</b>\n2️⃣ نام رکورد را بفرستید (برای ریشه دامنه <code>@</code>):", CANCEL_NEW)
 
 
-@dp.message(RecordForm.name)
-async def add_step3_content(m: Message, state: FSMContext):
-    await state.update_data(name=m.text.strip())
+@dp.message(RecordForm.name, F.text)
+async def new_name(m: Message, state: FSMContext):
+    name = m.text.strip()
+    if not name or " " in name or name.startswith("/"):
+        return await m.answer("نام نامعتبر است، دوباره بفرستید.", reply_markup=CANCEL_NEW)
+    await state.update_data(name=name)
     await state.set_state(RecordForm.content)
-    await m.answer("3️⃣ <b>مقدار (Target/IP)</b> را وارد کنید:\nمثال: <code>192.168.1.1</code>")
+    rtype = (await state.get_data())["type"]
+    await m.answer(f"3️⃣ مقدار را بفرستید:\nمثال: <code>{CONTENT_HINT[rtype]}</code>", reply_markup=CANCEL_NEW)
 
 
-@dp.message(RecordForm.content)
-async def add_step4_ttl(m: Message, state: FSMContext):
-    await state.update_data(content=m.text.strip())
+@dp.message(RecordForm.content, F.text)
+async def new_content(m: Message, state: FSMContext):
+    value = m.text.strip()
+    rtype = (await state.get_data())["type"]
+    if error := check_content(rtype, value):
+        return await m.answer(error, reply_markup=CANCEL_NEW)
+    await state.update_data(content=value)
+    if rtype == "MX":
+        await state.set_state(RecordForm.priority)
+        return await m.answer("اولویت (Priority) را بفرستید، مثلاً <code>10</code>:", reply_markup=CANCEL_NEW)
     await state.set_state(RecordForm.ttl)
-    await m.answer("4️⃣ مقدار <b>TTL</b> را وارد کنید:\n(عدد 1 برای اتوماتیک)")
+    await m.answer(f"4️⃣ TTL را بفرستید. {TTL_PROMPT}", reply_markup=CANCEL_NEW)
 
 
-@dp.message(RecordForm.ttl)
-async def add_step5_proxy(m: Message, state: FSMContext):
-    ttl = 1
-    if m.text.isdigit():
-        ttl = int(m.text)
+@dp.message(RecordForm.priority, F.text)
+async def new_priority(m: Message, state: FSMContext):
+    priority = parse_priority(m.text.strip())
+    if priority is None:
+        return await m.answer("عددی بین 0 تا 65535 بفرستید.", reply_markup=CANCEL_NEW)
+    await state.update_data(priority=priority)
+    await state.set_state(RecordForm.ttl)
+    await m.answer(f"4️⃣ TTL را بفرستید. {TTL_PROMPT}", reply_markup=CANCEL_NEW)
+
+
+@dp.message(RecordForm.ttl, F.text)
+async def new_ttl(m: Message, state: FSMContext):
+    ttl = parse_ttl(m.text.strip())
+    if ttl is None:
+        return await m.answer(f"TTL نامعتبر است. {TTL_PROMPT}", reply_markup=CANCEL_NEW)
     await state.update_data(ttl=ttl)
-
-    kb = InlineKeyboardBuilder()
-    kb.button(text=f"{ICONS['PROXIED']} روشن (Proxied)", callback_data="setproxy_true")
-    kb.button(text=f"{ICONS['DNS_ONLY']} خاموش (DNS Only)", callback_data="setproxy_false")
+    if (await state.get_data())["type"] not in PROXIABLE:
+        return await create_record(m, state, m.from_user.id, False)
     await state.set_state(RecordForm.proxied)
-    await m.answer("5️⃣ وضعیت <b>پروکسی (CDN)</b>:", reply_markup=kb.as_markup())
+    await m.answer("5️⃣ وضعیت پروکسی:", reply_markup=keyboard(
+        [(f"{icon('PROXIED')} Proxied", "newproxy:1"), (f"{icon('DNS_ONLY')} DNS Only", "newproxy:0")],
+        [("❌ لغو", "records")],
+    ))
 
 
-@dp.callback_query(F.data.startswith("setproxy_"))
-async def add_step6_finish(cb: CallbackQuery, state: FSMContext):
-    proxied = "true" in cb.data
+@dp.callback_query(RecordForm.proxied, F.data.startswith("newproxy:"))
+async def new_proxy(cb: CallbackQuery, state: FSMContext):
+    await create_record(cb, state, cb.from_user.id, cb.data.endswith("1"))
+
+
+async def create_record(event, state: FSMContext, uid: int, proxied: bool):
     data = await state.get_data()
     await state.clear()
-
-    zid = user_cache[cb.from_user.id]["curr_zone_id"]
-
-    await cb.message.edit_text(f"{ICONS['SPINNER']} در حال ارسال به کلودفلر...")
-
-    payload = {
-        "type": data["type"],
-        "name": data["name"],
-        "content": data["content"],
-        "ttl": data["ttl"],
-        "proxied": proxied,
-    }
-
-    try:
-        await cf_request(cb.from_user.id, "POST", f"/zones/{zid}/dns_records", payload)
-        kb = InlineKeyboardBuilder()
-        kb.button(text=f"{ICONS['BACK']} بازگشت به لیست", callback_data=f"zone_{zid}")
-        kb.adjust(1)
-        await cb.message.edit_text(
-            f"{ICONS['SUCCESS']} <b>رکورد با موفقیت ساخته شد!</b>",
-            reply_markup=kb.as_markup(),
-        )
-    except Exception as e:
-        await cb.message.edit_text(
-            f"{ICONS['ERROR']} خطا در ساخت رکورد:\n{e}",
-            reply_markup=back_btn(f"zone_{zid}"),
-        )
+    payload = {k: data[k] for k in ("type", "name", "content", "ttl", "priority") if k in data}
+    payload["proxied"] = proxied
+    await cf_call(token_of(uid), "POST", f"/zones/{data['zid']}/dns_records", payload)
+    await show(event, f"{icon('SUCCESS')} <b>رکورد ساخته شد.</b>",
+               keyboard([(f"{icon('BACK')} بازگشت به لیست", "records")]))
 
 
-# ==================== جزئیات رکورد + ویرایش دکمه‌ای ====================
-@dp.callback_query(F.data.startswith("rec_"))
-async def show_record_details(cb: CallbackQuery, state: FSMContext):
-    await state.clear()
-
-    rid = cb.data.split("_", 1)[1]
-    uid = cb.from_user.id
-
-    records = user_cache.get(uid, {}).get("records", [])
-    rec = next((r for r in records if r["id"] == rid), None)
-    if not rec:
-        return await cb.answer("رکورد در حافظه پیدا نشد، لیست را رفرش کنید.", show_alert=True)
-
-    zid = user_cache[uid]["curr_zone_id"]
-
-    proxy_st = (
-        f"{ICONS['ACTIVE']} فعال (Proxied)"
-        if rec.get("proxied")
-        else f"{ICONS['DNS_ONLY']} غیرفعال (DNS Only)"
-    )
-
+# ==================== جزئیات و ویرایش ====================
+def record_view(r: dict):
+    rid = r["id"]
     text = (
-        "<b>📋 جزئیات رکورد</b>\n"
-        "━━━━━━━━━━━━━━━━\n"
-        f"{ICONS['TYPE']} نوع: <b>{rec['type']}</b>\n"
-        f"{ICONS['NAME']} نام: <code>{rec['name']}</code>\n"
-        f"{ICONS['TARGET']} مقدار: <code>{rec['content']}</code>\n"
-        f"🛡 پروکسی: {proxy_st}\n"
-        f"{ICONS['TTL']} TTL: {rec['ttl']}"
+        "<b>📋 جزئیات رکورد</b>\n━━━━━━━━━━━━━━━━\n"
+        f"{icon('TYPE')} نوع: <b>{r['type']}</b>\n"
+        f"{icon('NAME')} نام: <code>{esc(r['name'])}</code>\n"
+        f"{icon('TARGET')} مقدار: <code>{esc(short(r.get('content', ''), 3000))}</code>\n"
+        f"{icon('TTL')} TTL: {'Auto' if r['ttl'] == 1 else r['ttl']}\n"
     )
+    if r["type"] == "MX":
+        text += f"🔢 اولویت: {r.get('priority')}\n"
+    if r["type"] in PROXIABLE:
+        text += f"🛡 پروکسی: {'✅ Proxied' if r.get('proxied') else 'DNS Only'}\n"
+    if r.get("comment"):
+        text += f"📝 کامنت: {esc(r['comment'])}\n"
 
-    kb = InlineKeyboardBuilder()
-    kb.button(text=f"{ICONS['EDIT']} تغییر نام", callback_data=f"editf_name_{rid}")
-    kb.button(text=f"{ICONS['EDIT']} تغییر مقدار", callback_data=f"editf_content_{rid}")
-    kb.button(text=f"{ICONS['EDIT']} تغییر TTL", callback_data=f"editf_ttl_{rid}")
-    kb.button(text=f"{ICONS['EDIT']} تغییر پروکسی", callback_data=f"editproxy_{rid}")
-    kb.button(text=f"{ICONS['DELETE']} حذف رکورد", callback_data=f"del_ask_{rid}")
-    kb.button(text=f"{ICONS['BACK']} بازگشت", callback_data=f"zone_{zid}")
-    kb.adjust(2, 2, 1, 1)
-
-    await cb.message.edit_text(text, reply_markup=kb.as_markup())
-
-
-# --- ویرایش تک‌فیلدی (نام / مقدار / TTL) ---
-@dp.callback_query(F.data.startswith("editf_"))
-async def edit_field_start(cb: CallbackQuery, state: FSMContext):
-    _, field, rid = cb.data.split("_", 2)
-    uid = cb.from_user.id
-
-    records = user_cache.get(uid, {}).get("records", [])
-    rec = next((r for r in records if r["id"] == rid), None)
-    if not rec:
-        return await cb.answer("رکورد در حافظه پیدا نشد، لیست را رفرش کنید.", show_alert=True)
-
-    zid = user_cache[uid]["curr_zone_id"]
-
-    await state.set_state(EditField.value)
-    await state.update_data(field=field, rid=rid, zid=zid, old=rec)
-
-    if field == "name":
-        prompt = (
-            f"نام فعلی: <code>{rec['name']}</code>\n"
-            "نام جدید را ارسال کنید:"
-        )
-    elif field == "content":
-        prompt = (
-            f"مقدار فعلی: <code>{rec['content']}</code>\n"
-            "مقدار جدید را ارسال کنید:"
-        )
-    elif field == "ttl":
-        prompt = (
-            f"TTL فعلی: <code>{rec['ttl']}</code>\n"
-            "TTL جدید را به صورت عدد (مثلاً 1 برای اتوماتیک) ارسال کنید:"
-        )
-    else:
-        return await cb.answer("فیلد ناشناخته.", show_alert=True)
-
-    kb = InlineKeyboardBuilder()
-    kb.button(text=f"{ICONS['CANCEL']} انصراف", callback_data=f"rec_{rid}")
-    kb.adjust(1)
-
-    await cb.message.edit_text(prompt, reply_markup=kb.as_markup())
+    rows = []
+    if r["type"] in RECORD_TYPES:
+        rows.append([("🔀 تغییر نوع", f"types:{rid}"), ("✏️ تغییر نام", f"edit:name:{rid}")])
+        rows.append([("✏️ تغییر مقدار", f"edit:content:{rid}"), ("✏️ تغییر TTL", f"edit:ttl:{rid}")])
+    extra = [("📝 کامنت", f"edit:comment:{rid}")]
+    if r["type"] == "MX":
+        extra.append(("🔢 اولویت", f"edit:priority:{rid}"))
+    if r["type"] in PROXIABLE:
+        extra.append(("🔌 خاموش‌کردن پروکسی" if r.get("proxied") else "☁️ روشن‌کردن پروکسی",
+                      f"proxy:{0 if r.get('proxied') else 1}:{rid}"))
+    rows.append(extra)
+    rows.append([(f"{icon('DELETE')} حذف رکورد", f"del:{rid}")])
+    rows.append([(f"{icon('BACK')} بازگشت", "records")])
+    return text, keyboard(*rows)
 
 
-@dp.message(EditField.value)
-async def edit_field_apply(m: Message, state: FSMContext):
-    data = await state.get_data()
-    field = data["field"]
-    rid = data["rid"]
-    zid = data["zid"]
-    old = data["old"]
-    uid = m.from_user.id
-
-    new_val = m.text.strip()
-    if not new_val:
-        return await m.answer("مقدار خالی است، دوباره ارسال کنید.")
-
-    payload = {
-        "type": old["type"],
-        "name": old["name"],
-        "content": old["content"],
-        "ttl": old["ttl"],
-        "proxied": old.get("proxied", False),
-    }
-
-    if field == "name":
-        payload["name"] = new_val
-    elif field == "content":
-        payload["content"] = new_val
-    elif field == "ttl":
-        if not new_val.isdigit():
-            return await m.answer("TTL باید یک عدد باشد. دوباره ارسال کنید.")
-        payload["ttl"] = int(new_val)
-    else:
-        await state.clear()
-        return await m.answer("فیلد ناشناخته.")
-
+@dp.callback_query(F.data.startswith("rec:"))
+async def record_details(cb: CallbackQuery, state: FSMContext):
     await state.clear()
-    await m.answer(f"{ICONS['SPINNER']} در حال اعمال تغییر...")
-
-    try:
-        updated = await cf_request(uid, "PUT", f"/zones/{zid}/dns_records/{rid}", payload)
-
-        records = user_cache.get(uid, {}).get("records", [])
-        for i, r in enumerate(records):
-            if r["id"] == rid:
-                records[i] = updated
-                break
-
-        kb = InlineKeyboardBuilder()
-        kb.button(text=f"{ICONS['BACK']} بازگشت به جزئیات رکورد", callback_data=f"rec_{rid}")
-        kb.adjust(1)
-        await m.answer(
-            f"{ICONS['SUCCESS']} تغییر با موفقیت انجام شد.",
-            reply_markup=kb.as_markup()
-        )
-    except Exception as e:
-        await m.answer(f"{ICONS['ERROR']} خطا در ویرایش: {e}")
+    await show(cb, *record_view(await get_record(cb.from_user.id, cb.data.split(":")[1])))
 
 
-# --- ویرایش فقط پروکسی ---
-@dp.callback_query(F.data.startswith("editproxy_"))
-async def edit_proxy_menu(cb: CallbackQuery):
-    rid = cb.data.split("_", 1)[1]
-    uid = cb.from_user.id
-
-    records = user_cache.get(uid, {}).get("records", [])
-    rec = next((r for r in records if r["id"] == rid), None)
-    if not rec:
-        return await cb.answer("رکورد در حافظه پیدا نشد، لیست را رفرش کنید.", show_alert=True)
-
-    current = rec.get("proxied", False)
-    curr_txt = (
-        f"{ICONS['ACTIVE']} فعال (Proxied)" if current else f"{ICONS['DNS_ONLY']} غیرفعال (DNS Only)"
-    )
-
-    kb = InlineKeyboardBuilder()
-    kb.button(text=f"{ICONS['PROXIED']} روشن (Proxied)", callback_data=f"setproxyrec_true_{rid}")
-    kb.button(text=f"{ICONS['DNS_ONLY']} خاموش (DNS Only)", callback_data=f"setproxyrec_false_{rid}")
-    kb.button(text=f"{ICONS['BACK']} بازگشت", callback_data=f"rec_{rid}")
-    kb.adjust(2, 1)
-
-    await cb.message.edit_text(
-        f"وضعیت فعلی پروکسی: {curr_txt}\n"
-        "وضعیت جدید را انتخاب کنید:",
-        reply_markup=kb.as_markup()
-    )
+async def save_record(event, uid: int, zid: str, rid: str, method: str, payload: dict):
+    updated = await cf_call(token_of(uid), method, f"/zones/{zid}/dns_records/{rid}", payload)
+    text, markup = record_view(updated)
+    await show(event, f"{icon('SUCCESS')} تغییر اعمال شد.\n\n{text}", markup)
 
 
-@dp.callback_query(F.data.startswith("setproxyrec_"))
-async def edit_proxy_apply(cb: CallbackQuery):
-    _, val, rid = cb.data.split("_", 2)
-    proxied = (val == "true")
-    uid = cb.from_user.id
+@dp.callback_query(F.data.startswith("proxy:"))
+async def toggle_proxy(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    _, value, rid = cb.data.split(":")
+    zid, _ = zone_of(cb.from_user.id)
+    await save_record(cb, cb.from_user.id, zid, rid, "PATCH", {"proxied": value == "1"})
 
-    records = user_cache.get(uid, {}).get("records", [])
-    rec = next((r for r in records if r["id"] == rid), None)
-    if not rec:
-        return await cb.answer("رکورد در حافظه پیدا نشد، لیست را رفرش کنید.", show_alert=True)
 
-    zid = user_cache[uid]["curr_zone_id"]
+@dp.callback_query(F.data.startswith("edit:"))
+async def edit_start(cb: CallbackQuery, state: FSMContext):
+    _, field, rid = cb.data.split(":")
+    r = await get_record(cb.from_user.id, rid)
+    zid, _ = zone_of(cb.from_user.id)
+    await state.clear()
+    await state.set_state(EditForm.value)
+    await state.update_data(field=field, rid=rid, zid=zid, rtype=r["type"])
+    label = {"name": "نام", "content": "مقدار", "ttl": "TTL", "comment": "کامنت", "priority": "اولویت"}[field]
+    hint = f"\n{TTL_PROMPT}" if field == "ttl" else "\nبرای حذف کامنت <code>-</code> بفرستید." if field == "comment" else ""
+    await show(cb, f"{label} فعلی: <code>{esc(short(str(r.get(field) or '—'), 3000))}</code>\n"
+                   f"{label} جدید را بفرستید:{hint}", back_btn(f"rec:{rid}"))
 
+
+@dp.message(EditForm.value, F.text)
+async def edit_apply(m: Message, state: FSMContext):
+    data = await state.get_data()
+    field, rid, value = data["field"], data["rid"], m.text.strip()
+    error = None
+    if field == "content":
+        error = check_content(data["rtype"], value)
+    elif field == "ttl":
+        value = parse_ttl(value)
+        error = None if value is not None else f"TTL نامعتبر است. {TTL_PROMPT}"
+    elif field == "priority":
+        value = parse_priority(value)
+        error = None if value is not None else "عددی بین 0 تا 65535 بفرستید."
+    elif field == "name":
+        error = "نام نامعتبر است." if not value or " " in value or value.startswith("/") else None
+    elif field == "comment" and value == "-":
+        value = ""
+    if error:
+        return await m.answer(error, reply_markup=back_btn(f"rec:{rid}"))
+    await state.clear()
+    # PATCH فقط همین فیلد را تغییر می‌دهد و بقیه تنظیمات رکورد حفظ می‌شود
+    await save_record(m, m.from_user.id, data["zid"], rid, "PATCH", {field: value})
+
+
+# ---------- تغییر نوع رکورد ----------
+@dp.callback_query(F.data.startswith("types:"))
+async def type_menu(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    rid = cb.data.split(":")[1]
+    r = await get_record(cb.from_user.id, rid)
+    types = [(f"✔️ {t}" if t == r["type"] else t, "noop" if t == r["type"] else f"retype:{t}:{rid}")
+             for t in RECORD_TYPES]
+    await show(cb, f"🔀 نوع فعلی: <b>{r['type']}</b>\nنوع جدید را انتخاب کنید:",
+               keyboard(types[:3], types[3:], [(f"{icon('BACK')} بازگشت", f"rec:{rid}")]))
+
+
+@dp.callback_query(F.data.startswith("retype:"))
+async def retype_start(cb: CallbackQuery, state: FSMContext):
+    _, new_type, rid = cb.data.split(":")
+    r = await get_record(cb.from_user.id, rid)
+    zid, _ = zone_of(cb.from_user.id)
+    await state.set_state(EditForm.retype_content)
+    await state.set_data({"zid": zid, "rid": rid, "new_type": new_type, "old": r})
+
+    rows = []
+    content = r.get("content", "")
+    if not check_content(new_type, content):
+        rows.append([("✅ همین مقدار فعلی", "keep")])
+    rows.append([(f"{icon('CANCEL')} انصراف", f"rec:{rid}")])
+    await show(cb, f"🔀 <b>{r['type']} ➜ {new_type}</b>\n"
+                   f"مقدار فعلی: <code>{esc(short(content, 3000))}</code>\n\n"
+                   f"مقدار جدید را بفرستید، مثلاً <code>{CONTENT_HINT[new_type]}</code>", keyboard(*rows))
+
+
+async def retype_content(event, state: FSMContext, uid: int, value: str):
+    data = await state.get_data()
+    if error := check_content(data["new_type"], value):
+        return await show(event, error, back_btn(f"rec:{data['rid']}"))
+    await state.update_data(content=value)
+    if data["new_type"] == "MX":
+        await state.set_state(EditForm.retype_priority)
+        return await show(event, "اولویت (Priority) را بفرستید، مثلاً <code>10</code>:",
+                          back_btn(f"rec:{data['rid']}"))
+    await retype_finish(event, state, uid)
+
+
+async def retype_finish(event, state: FSMContext, uid: int, priority: int | None = None):
+    data = await state.get_data()
+    await state.clear()
+    old, new_type = data["old"], data["new_type"]
     payload = {
-        "type": rec["type"],
-        "name": rec["name"],
-        "content": rec["content"],
-        "ttl": rec["ttl"],
-        "proxied": proxied,
+        "type": new_type,
+        "name": old["name"],
+        "content": data["content"],
+        "ttl": old["ttl"],
+        "proxied": bool(old.get("proxied")) and new_type in PROXIABLE,
+        "comment": old.get("comment") or "",
+        "tags": old.get("tags") or [],
     }
-
-    await cb.message.edit_text(f"{ICONS['SPINNER']} در حال اعمال تغییر پروکسی...")
-
-    try:
-        updated = await cf_request(uid, "PUT", f"/zones/{zid}/dns_records/{rid}", payload)
-
-        for i, r in enumerate(records):
-            if r["id"] == rid:
-                records[i] = updated
-                break
-
-        await cb.message.edit_text(
-            f"{ICONS['SUCCESS']} پروکسی با موفقیت تغییر کرد.",
-            reply_markup=back_btn(f"rec_{rid}")
-        )
-    except Exception as e:
-        await cb.message.edit_text(
-            f"{ICONS['ERROR']} خطا در تغییر پروکسی: {e}",
-            reply_markup=back_btn(f"rec_{rid}")
-        )
+    if priority is not None:
+        payload["priority"] = priority
+    await save_record(event, uid, data["zid"], data["rid"], "PUT", payload)
 
 
-# --- حذف رکورد ---
-@dp.callback_query(F.data.startswith("del_ask_"))
-async def delete_ask(cb: CallbackQuery):
-    rid = cb.data.split("_", 2)[2]
-    kb = InlineKeyboardBuilder()
-    kb.button(text=f"{ICONS['CONFIRM']} بله، حذف کن", callback_data=f"del_confirm_{rid}")
-    kb.button(text=f"{ICONS['CANCEL']} خیر", callback_data=f"rec_{rid}")
-    kb.adjust(2)
-    await cb.message.edit_text("⚠️ <b>آیا از حذف این رکورد مطمئن هستید؟</b>", reply_markup=kb.as_markup())
+@dp.callback_query(EditForm.retype_content, F.data == "keep")
+async def retype_keep(cb: CallbackQuery, state: FSMContext):
+    old = (await state.get_data())["old"]
+    await retype_content(cb, state, cb.from_user.id, old.get("content", ""))
 
 
-@dp.callback_query(F.data.startswith("del_confirm_"))
-async def delete_confirm(cb: CallbackQuery):
-    rid = cb.data.split("_", 2)[2]
-    zid = user_cache[cb.from_user.id]["curr_zone_id"]
-    try:
-        await cf_request(cb.from_user.id, "DELETE", f"/zones/{zid}/dns_records/{rid}")
-        await cb.message.edit_text(
-            f"{ICONS['DELETE']} رکورد با موفقیت حذف شد.",
-            reply_markup=back_btn(f"zone_{zid}"),
-        )
-    except Exception as e:
-        await cb.message.edit_text(
-            f"{ICONS['ERROR']} خطا: {e}",
-            reply_markup=back_btn(f"zone_{zid}"),
-        )
+@dp.message(EditForm.retype_content, F.text)
+async def retype_value(m: Message, state: FSMContext):
+    await retype_content(m, state, m.from_user.id, m.text.strip())
+
+
+@dp.message(EditForm.retype_priority, F.text)
+async def retype_priority(m: Message, state: FSMContext):
+    priority = parse_priority(m.text.strip())
+    if priority is None:
+        return await m.answer("عددی بین 0 تا 65535 بفرستید.")
+    await retype_finish(m, state, m.from_user.id, priority)
+
+
+# ---------- حذف ----------
+@dp.callback_query(F.data.startswith("del:"))
+async def delete_ask(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    rid = cb.data.split(":")[1]
+    r = await get_record(cb.from_user.id, rid)
+    await show(cb, f"⚠️ <b>این رکورد حذف شود؟</b>\n{r['type']} <code>{esc(r['name'])}</code>", keyboard(
+        [(f"{icon('CONFIRM')} بله، حذف کن", f"delok:{rid}"), (f"{icon('CANCEL')} خیر", f"rec:{rid}")]
+    ))
+
+
+@dp.callback_query(F.data.startswith("delok:"))
+async def delete_record(cb: CallbackQuery):
+    uid = cb.from_user.id
+    zid, _ = zone_of(uid)
+    await cf_call(token_of(uid), "DELETE", f"/zones/{zid}/dns_records/{cb.data.split(':')[1]}")
+    await show(cb, f"{icon('DELETE')} رکورد حذف شد.",
+               keyboard([(f"{icon('BACK')} بازگشت به لیست", "records")]))
+
+
+# ==================== خطاها و پیام‌های دیگر ====================
+@dp.callback_query()
+async def stale_button(cb: CallbackQuery):
+    await cb.answer("این دکمه منقضی شده است. /start را بزنید.", show_alert=True)
+
+
+@dp.message()
+async def fallback(m: Message):
+    await m.answer("متوجه نشدم. یک پیام متنی مناسب بفرستید یا /start بزنید.")
+
+
+@dp.errors()
+async def on_error(event: ErrorEvent):
+    if isinstance(event.exception, CFError):
+        text = f"{icon('ERROR')} خطا: {esc(short(str(event.exception), 1000))}"
+    else:
+        logging.exception("unhandled error", exc_info=event.exception)
+        text = f"{icon('ERROR')} خطای غیرمنتظره رخ داد. جزئیات در لاگ ربات ثبت شد."
+    update = event.update
+    message = update.message or (update.callback_query and update.callback_query.message)
+    if message:
+        await message.answer(text, reply_markup=back_btn())
 
 
 # ==================== Main ====================
 async def main():
+    logging.basicConfig(level=logging.INFO)
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     await bot.delete_webhook(drop_pending_updates=True)
     print("🟢 Bot is running...")
