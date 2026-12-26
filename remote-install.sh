@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-REPO_URL="https://github.com/MohmRzw/cloudflare-flaredns-bot.git"
+REPO_URL="https://github.com/Vahid-Spacer/cloudflare-flaredns-bot.git"
 INSTALL_DIR="$HOME/cloudflare-flaredns-bot"
 
 echo ">>> Flare DNS remote installer"
