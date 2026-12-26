@@ -23,7 +23,10 @@ if [ -d "$INSTALL_DIR/.git" ]; then
     fi
 else
     echo ">>> Cloning repository into: $INSTALL_DIR"
-    rm -rf "$INSTALL_DIR"
+    if [ -e "$INSTALL_DIR" ]; then
+        echo "✖ $INSTALL_DIR already exists and is not a git repository. Move it first."
+        exit 1
+    fi
     git clone "$REPO_URL" "$INSTALL_DIR"
     cd "$INSTALL_DIR"
     echo "✔ Repository cloned."
